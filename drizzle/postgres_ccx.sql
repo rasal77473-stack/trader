@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS config (
 
 CREATE TABLE IF NOT EXISTS shares (
   symbol TEXT PRIMARY KEY,
-  class SMALLINT UNIQUE NOT NULL CHECK (class BETWEEN 1 AND 12),
+  name TEXT NOT NULL DEFAULT '',
+  class SMALLINT,
   price BIGINT NOT NULL CHECK (price > 0),
   previous BIGINT NOT NULL CHECK (previous > 0),
   opening BIGINT NOT NULL CHECK (opening > 0),
@@ -419,9 +420,10 @@ INSERT INTO config(id, market, initial_credit, max_order, max_change, trading_st
 VALUES (1, 'closed', 1000000, 500, 10, '09:00', '15:00', 0, 0, 1, NOW(), 10000, 'ADMIN786')
 ON CONFLICT (id) DO NOTHING;
 
-INSERT INTO shares(symbol, class, price, previous, opening, high, low, active, updated_at)
+INSERT INTO shares(symbol, name, class, price, previous, opening, high, low, active, updated_at)
 SELECT
   'CLS' || LPAD(i::TEXT, 2, '0'),
+  'Class ' || i::TEXT,
   i,
   10000, 10000, 10000, 10000, 10000, 1, NOW()
 FROM generate_series(1, 12) AS i
