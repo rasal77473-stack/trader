@@ -29,7 +29,7 @@ function normalizeRow(row: any) {
       'trades', 'volume', 'traders', 'pending', 'pending_value', 'settled',
       'settled_value', 'rejected', 'reserved', 'reserved_qty', 'students',
       'brokers', 'officers', 'classes', 'trial_accounts', 'existing_campus_trades',
-      'launch_price', 'expires', 'window_ms', 'n', 'id', 'qty', 'count', 'class',
+      'launch_price', 'expires', 'window_ms', 'n', 'qty', 'count', 'class',
       'active', 'mock', 'clearing_access', 'max_order', 'max_change', 'scheduled',
       'demo_login', 'initialized', 'published', 'archived', 'seed', 'trial_identity',
     ].includes(k)) {
