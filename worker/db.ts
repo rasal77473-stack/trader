@@ -50,6 +50,8 @@ function toPgSql(sql: string) {
     .replace(/\bs\.user\b/gi, 's.user_id')
     .replace(/\bsessions\.user\b/gi, 'sessions.user_id')
     .replace(/INSERT INTO sessions\(hash,user,expires\)/gi, 'INSERT INTO sessions(hash,user_id,expires)')
+    .replace(/UPDATE sessions SET user=/gi, 'UPDATE sessions SET user_id=')
+    .replace(/WHERE user=/gi, 'WHERE user_id=')
     .replace(/DELETE FROM sessions WHERE user=/gi, 'DELETE FROM sessions WHERE user_id=')
     .replace(/DELETE FROM sessions WHERE user\s+IN/gi, 'DELETE FROM sessions WHERE user_id IN')
     .replace(/\blogin_attempts\(key,count,window\)/gi, 'login_attempts(key,count,window_ms)')
