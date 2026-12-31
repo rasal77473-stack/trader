@@ -238,7 +238,8 @@ export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!d
   const allowed=['morning_bliss','academic','overall','attendance','competitions','discipline','achievements'];
   if(!allowed.includes(element))err('Invalid performance element');
   const score=Number(b.score);
-  if(!Number.isFinite(score)||score<0||score>100)err('Score must be between 0 and 100');
+  const minScore=element==='discipline'?-100:0;
+  if(!Number.isFinite(score)||score<minScore||score>100)err(`Score must be between ${minScore} and 100`);
   const note=String(b.note||'').trim();
   if(note.length<2)err('Enter a note for this update');
   const symbols=Array.isArray(b.symbols)?[...new Set(b.symbols.map(x=>String(x).trim().toUpperCase()).filter(x=>symFormat.test(x)))]:[];

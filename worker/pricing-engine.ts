@@ -76,13 +76,14 @@ export function computeCpi(scores: Record<string, any>) {
       throw Object.assign(new Error(`Missing score for ${CPI_LABELS[key]} (missing data cannot default to 0)`), { status: 400 });
     }
     const num = Number(raw);
-    if (!Number.isFinite(num) || num < 0 || num > 100) {
-      throw Object.assign(new Error(`${CPI_LABELS[key]} must be between 0 and 100`), { status: 400 });
+    const minScore = key === 'discipline' ? -100 : 0;
+    if (!Number.isFinite(num) || num < minScore || num > 100) {
+      throw Object.assign(new Error(`${CPI_LABELS[key]} must be between ${minScore} and 100`), { status: 400 });
     }
     clean[key] = Math.round(num * 100) / 100;
     total += clean[key] * weight;
   }
-  const cpi = Math.round(total * 100) / 100;
+  const cpi = Math.max(0, Math.round(total * 100) / 100);
   return { scores: clean, cpi, rating: ratingForCpi(cpi) };
 }
 
