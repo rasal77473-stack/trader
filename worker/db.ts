@@ -32,11 +32,6 @@ function normalizeRow(row: any) {
       'launch_price', 'expires', 'window_ms', 'n', 'qty', 'count', 'class',
       'active', 'mock', 'clearing_access', 'max_order', 'max_change', 'scheduled',
       'demo_login', 'initialized', 'published', 'archived', 'seed', 'trial_identity',
-      'prev_fundamental', 'raw_value', 'final_value', 'published_value', 'ltp_at_calc',
-      'price_diff', 'fundamental_bps', 'ds_bps', 'sentiment_bps', 'event_bps', 'total_bps',
-      'limit_bps', 'buy_qty', 'sell_qty', 'version', 'config_version', 'cpi_multiplier_bps',
-      'max_move_bps', 'limit_applied', 'acknowledged', 'overlap_warning',
-      'enable_cpi', 'enable_demand_supply', 'enable_sentiment', 'enable_events', 'adjustment_bps',
     ].includes(k)) {
       out[k] = Number(v);
     } else if (k === 'trial_identity') {
@@ -97,6 +92,51 @@ export function createDbAdapter(env: any) {
     return {
       isPostgres: true,
       prepare: (sql: string) => makeStmt(sql),
+      async withTransaction(fn: (tx: any) => Promise<any>) {
+        const client = await pool.connect();
+        const txStmt = (sql: string, params: any[] = []) => ({
+          sql,
+          params,
+          bind(...v: any[]) {
+            return txStmt(sql, v);
+          },
+          async all() {
+            const res = await client.query(toPgSql(sql), params);
+            return { results: res.rows.map(normalizeRow), meta: { changes: res.rowCount ?? 0 } };
+          },
+          async first() {
+            const res = await client.query(toPgSql(sql), params);
+            return res.rows[0] ? normalizeRow(res.rows[0]) : null;
+          },
+          async run() {
+            const res = await client.query(toPgSql(sql), params);
+            return { results: res.rows.map(normalizeRow), meta: { changes: res.rowCount ?? 0 } };
+          },
+        });
+        const tx = {
+          isPostgres: true,
+          prepare: (sql: string) => txStmt(sql),
+          async batch(stmts: any[]) {
+            const results = [];
+            for (const st of stmts) {
+              const res = await client.query(toPgSql(st.sql), st.params);
+              results.push({ results: res.rows.map(normalizeRow), meta: { changes: res.rowCount ?? 0 } });
+            }
+            return results;
+          },
+        };
+        try {
+          await client.query('BEGIN');
+          const out = await fn(tx);
+          await client.query('COMMIT');
+          return out;
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
+        }
+      },
       async batch(stmts: any[]) {
         const client = await pool.connect();
         try {

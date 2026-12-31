@@ -138,56 +138,52 @@ export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!d
    const pendSell=Number((await one(db,"SELECT COALESCE(SUM(qty),0) n FROM clearing_orders WHERE student=? AND symbol=? AND side='sell' AND status='pending'",student.id,sym))?.n||0);
    if(held-resQty-pendSell<qty)err('Insufficient available shares for sell limit order',409);
   }
-  const orderId=uuid(),t=now();
-  await db.batch([
-   q(db,'INSERT INTO limit_orders(id,account_id,broker_id,symbol,side,limit_price,qty,filled_qty,remaining_qty,status,reserved_cash,reserved_qty,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?,?)',orderId,student.id,actor.id,sym,side,limitPrice,qty,qty,'open',needCash,side==='sell'?qty:0,t,t),
-   audit(db,actor.id,'Limit order placed',orderId,`${side} ${qty} ${sym} @ ${limitPrice}`)
-  ]);
-  // Run price-time priority matching against opposite resting orders
-  let rem=qty,matches=[];
-  const opposite=side==='buy'
-   ? await all(db,"SELECT * FROM limit_orders WHERE symbol=? AND side='sell' AND status IN('open','partial') AND account_id!=? AND limit_price<=? ORDER BY limit_price ASC, seq ASC LIMIT 50",sym,student.id,limitPrice)
-   : await all(db,"SELECT * FROM limit_orders WHERE symbol=? AND side='buy' AND status IN('open','partial') AND account_id!=? AND limit_price>=? ORDER BY limit_price DESC, seq ASC LIMIT 50",sym,student.id,limitPrice);
-  for(const rest of opposite){
-   if(rem<=0)break;
-   const fillQty=Math.min(rem,Number(rest.remaining_qty));
-   if(fillQty<=0)continue;
-   const execPrice=Number(rest.limit_price); // resting order's price
-   const buyOrd=side==='buy'?{id:orderId,account_id:student.id}:{id:rest.id,account_id:rest.account_id};
-   const sellOrd=side==='sell'?{id:orderId,account_id:student.id}:{id:rest.id,account_id:rest.account_id};
-   const tradeId='TRD-'+uuid().slice(0,8).toUpperCase();
-   const nextRestRem=Number(rest.remaining_qty)-fillQty;
-   const nextRestFilled=Number(rest.filled_qty)+fillQty;
-   const nextRestStatus=nextRestRem===0?'filled':'partial';
-   rem-=fillQty;
-   const nextIncRem=rem,nextIncFilled=qty-rem,nextIncStatus=rem===0?'filled':'partial';
+  // Run atomic price-time priority matching with row locking (SELECT ... FOR UPDATE)
+  const runMatch=async(tx)=>{
+   const orderId=uuid(),t=now();
+   await tx.prepare('INSERT INTO limit_orders(id,account_id,broker_id,symbol,side,limit_price,qty,filled_qty,remaining_qty,status,reserved_cash,reserved_qty,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?,?)').bind(orderId,student.id,actor.id,sym,side,limitPrice,qty,qty,'open',needCash,side==='sell'?qty:0,t,t).run();
+   await audit(tx,actor.id,'Limit order placed',orderId,`${side} ${qty} ${sym} @ ${limitPrice}`).run();
+   const forUpd=tx.isPostgres?' FOR UPDATE':'';
+   const opposite=side==='buy'
+    ? (await tx.prepare(`SELECT * FROM limit_orders WHERE symbol=? AND side='sell' AND status IN('open','partial') AND account_id!=? AND limit_price<=? ORDER BY limit_price ASC, seq ASC LIMIT 50${forUpd}`).bind(sym,student.id,limitPrice).all()).results||[]
+    : (await tx.prepare(`SELECT * FROM limit_orders WHERE symbol=? AND side='buy' AND status IN('open','partial') AND account_id!=? AND limit_price>=? ORDER BY limit_price DESC, seq ASC LIMIT 50${forUpd}`).bind(sym,student.id,limitPrice).all()).results||[];
+   let rem=qty,matches=[];
    const autoSettle=!!cfg.auto_settlement;
-   const settleId=autoSettle?'STL-'+uuid().slice(0,8).toUpperCase():null;
-   const matchStmts=[
-    q(db,'INSERT INTO matched_trades(id,symbol,buy_order_id,sell_order_id,buyer_id,seller_id,qty,price,total,settlement_status,settlement_id,settled_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',tradeId,sym,buyOrd.id,sellOrd.id,buyOrd.account_id,sellOrd.account_id,fillQty,execPrice,fillQty*execPrice,autoSettle?'settled':'pending_clearing',settleId,autoSettle?t:null,t),
-    q(db,'UPDATE limit_orders SET filled_qty=?,remaining_qty=?,status=?,updated_at=? WHERE id=?',nextRestFilled,nextRestRem,nextRestStatus,t,rest.id),
-    q(db,'UPDATE limit_orders SET filled_qty=?,remaining_qty=?,status=?,updated_at=? WHERE id=?',nextIncFilled,nextIncRem,nextIncStatus,t,orderId),
-    q(db,'UPDATE shares SET ltp=?,updated_at=? WHERE symbol=?',execPrice,t,sym),
-    audit(db,'MATCH_ENGINE','Trade matched',tradeId,`${sym} ${fillQty} @ ${execPrice} (resting ${rest.id.slice(0,8)})${autoSettle?' · auto-settled':''}`)
-   ];
-   if(autoSettle){
+   for(const rest of opposite){
+    if(rem<=0)break;
+    const fillQty=Math.min(rem,Number(rest.remaining_qty));
+    if(fillQty<=0)continue;
+    const execPrice=Number(rest.limit_price);
     const total=fillQty*execPrice;
-    const sellHold=await one(db,'SELECT qty,cost FROM holdings WHERE student=? AND symbol=?',sellOrd.account_id,sym);
-    const newSellCost=Number(sellHold?.qty||0)<=fillQty?0:Math.round(Number(sellHold.cost)*(Number(sellHold.qty)-fillQty)/Number(sellHold.qty));
-    matchStmts.push(
-     q(db,'UPDATE accounts SET balance=balance-?,updated_at=? WHERE id=?',total,t,buyOrd.account_id),
-     q(db,'UPDATE accounts SET balance=balance+?,updated_at=? WHERE id=?',total,t,sellOrd.account_id),
-     q(db,'UPDATE holdings SET qty=qty-?,cost=? WHERE student=? AND symbol=?',fillQty,newSellCost,sellOrd.account_id,sym),
-     q(db,'INSERT INTO holdings(student,symbol,qty,cost) VALUES(?,?,?,?) ON CONFLICT(student,symbol) DO UPDATE SET qty=holdings.qty+?,cost=holdings.cost+?',buyOrd.account_id,sym,fillQty,total,fillQty,total),
-     q(db,'UPDATE limit_orders SET reserved_cash=GREATEST(0,reserved_cash-?) WHERE id=?',total,buyOrd.id),
-     q(db,'UPDATE limit_orders SET reserved_qty=GREATEST(0,reserved_qty-?) WHERE id=?',fillQty,sellOrd.id),
-     audit(db,'AUTO_CLEARING','Match auto-settled',settleId,`${sym} ${fillQty} @ ${execPrice} | ${buyOrd.account_id} ← ${sellOrd.account_id}`)
-    );
+    const buyOrd=side==='buy'?{id:orderId,account_id:student.id}:{id:rest.id,account_id:rest.account_id};
+    const sellOrd=side==='sell'?{id:orderId,account_id:student.id}:{id:rest.id,account_id:rest.account_id};
+    const tradeId='TRD-'+uuid().slice(0,8).toUpperCase();
+    const settleId=autoSettle?'STL-'+uuid().slice(0,8).toUpperCase():null;
+    const nextRestRem=Number(rest.remaining_qty)-fillQty,nextRestFilled=Number(rest.filled_qty)+fillQty,nextRestStatus=nextRestRem===0?'filled':'partial';
+    rem-=fillQty;
+    const nextIncRem=rem,nextIncFilled=qty-rem,nextIncStatus=rem===0?'filled':'partial';
+    await tx.prepare('INSERT INTO matched_trades(id,symbol,buy_order_id,sell_order_id,buyer_id,seller_id,qty,price,total,settlement_status,settlement_id,settled_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(tradeId,sym,buyOrd.id,sellOrd.id,buyOrd.account_id,sellOrd.account_id,fillQty,execPrice,total,autoSettle?'settled':'pending_clearing',settleId,autoSettle?t:null,t).run();
+    await tx.prepare('UPDATE limit_orders SET filled_qty=?,remaining_qty=?,status=?,updated_at=? WHERE id=?').bind(nextRestFilled,nextRestRem,nextRestStatus,t,rest.id).run();
+    await tx.prepare('UPDATE limit_orders SET filled_qty=?,remaining_qty=?,status=?,updated_at=? WHERE id=?').bind(nextIncFilled,nextIncRem,nextIncStatus,t,orderId).run();
+    await tx.prepare('UPDATE shares SET ltp=?,updated_at=? WHERE symbol=?').bind(execPrice,t,sym).run();
+    await audit(tx,'MATCH_ENGINE','Trade matched',tradeId,`${sym} ${fillQty} @ ${execPrice} (resting ${rest.id.slice(0,8)})${autoSettle?' · auto-settled':''}`).run();
+    if(autoSettle){
+     const sellHold=await tx.prepare('SELECT qty,cost FROM holdings WHERE student=? AND symbol=?').bind(sellOrd.account_id,sym).first();
+     const newSellCost=Number(sellHold?.qty||0)<=fillQty?0:Math.round(Number(sellHold.cost)*(Number(sellHold.qty)-fillQty)/Number(sellHold.qty));
+     await tx.prepare('UPDATE accounts SET balance=balance-?,updated_at=? WHERE id=?').bind(total,t,buyOrd.account_id).run();
+     await tx.prepare('UPDATE accounts SET balance=balance+?,updated_at=? WHERE id=?').bind(total,t,sellOrd.account_id).run();
+     await tx.prepare('UPDATE holdings SET qty=qty-?,cost=? WHERE student=? AND symbol=?').bind(fillQty,newSellCost,sellOrd.account_id,sym).run();
+     await tx.prepare('INSERT INTO holdings(student,symbol,qty,cost) VALUES(?,?,?,?) ON CONFLICT(student,symbol) DO UPDATE SET qty=holdings.qty+?,cost=holdings.cost+?').bind(buyOrd.account_id,sym,fillQty,total,fillQty,total).run();
+     await tx.prepare('UPDATE limit_orders SET reserved_cash=GREATEST(0,reserved_cash-?) WHERE id=?').bind(total,buyOrd.id).run();
+     await tx.prepare('UPDATE limit_orders SET reserved_qty=GREATEST(0,reserved_qty-?) WHERE id=?').bind(fillQty,sellOrd.id).run();
+     await audit(tx,'AUTO_CLEARING','Match auto-settled',settleId,`${sym} ${fillQty} @ ${execPrice} | ${buyOrd.account_id} ← ${sellOrd.account_id}`).run();
+    }
+    matches.push({id:tradeId,qty:fillQty,price:execPrice,total,settlement_id:settleId,settlement_status:autoSettle?'settled':'pending_clearing'});
    }
-   await db.batch(matchStmts);
-   matches.push({id:tradeId,qty:fillQty,price:execPrice,total:fillQty*execPrice,settlement_id:settleId,settlement_status:autoSettle?'settled':'pending_clearing'});
-  }
-  return json({order_id:orderId,remaining_qty:rem,matches,portfolio:await portfolio(db,student.id)});
+   return {order_id:orderId,remaining_qty:rem,matches};
+  };
+  const out=db.withTransaction?await db.withTransaction(runMatch):await runMatch(db);
+  return json({...out,portfolio:await portfolio(db,student.id)});
  }
  if(path==='clearing/settle-match'&&method==='POST'){
   requireRole(actor,'clearing','admin');
