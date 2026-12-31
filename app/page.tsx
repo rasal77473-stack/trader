@@ -93,6 +93,15 @@ function PricingEnginePage({m,a,mutate,toast}){
  const [sent,setSent]=useState(0),[event,setEvent]=useState('none'),[skipCpi,setSkipCpi]=useState(false),[dsMode,setDsMode]=useState('auto'),[dsCustom,setDsCustom]=useState('0');
  const [period,setPeriod]=useState(new Date().toISOString().slice(0,10)),[reason,setReason]=useState(''),[publishSig,setPublishSig]=useState(true);
  const [preview,setPreview]=useState(null),[busy,setBusy]=useState(false);
+ const [elModal,setElModal]=useState(null),[elShares,setElShares]=useState([]),[elScore,setElScore]=useState('85'),[elNote,setElNote]=useState(''),[elSignal,setElSignal]=useState(true);
+ const openElement=(field)=>{setElModal(field);setElShares(selected.length?selected:(m.shares[0]?[m.shares[0].symbol]:[]));setElScore('85');setElNote('')};
+ const toggleElShare=(sym)=>setElShares(prev=>prev.includes(sym)?prev.filter(x=>x!==sym):[...prev,sym]);
+ async function submitElement(e){
+  e.preventDefault();if(!elShares.length){toast('Select at least one class',true);return}
+  setBusy(true);
+  const ok=await mutate('admin/pricing-engine/element',{element:elModal[0],symbols:elShares,score:Number(elScore),note:elNote,effective_period:period,publish_signal:elSignal},`${elModal[1]} updated for ${elShares.length} class${elShares.length===1?'':'es'}`);
+  setBusy(false);if(ok)setElModal(null);
+ }
  const allSelected=m.shares.length>0&&selected.length===m.shares.length;
  const toggle=(sym)=>{setSelected(prev=>prev.includes(sym)?prev.filter(x=>x!==sym):[...prev,sym]);setPreview(null)};
  const liveCpi=Math.round(CPI_FIELDS.reduce((sum,[k,,w])=>sum+(Number(scores[k]||0)*w/100),0)*100)/100;
@@ -111,7 +120,11 @@ function PricingEnginePage({m,a,mutate,toast}){
   if(ok){setPreview(null);setReason('')}
  }
  return <>
-  <Card title="1. Select target shares" extra={<><Badge>{selected.length} selected</Badge><Button kind="secondary" onClick={()=>{setSelected(allSelected?[]:m.shares.map(x=>x.symbol));setPreview(null)}}>{allSelected?'Clear all':'Select all shares'}</Button></>}>
+  <Card title="Quick element buttons — click an element, pick class(es) & add note">
+   <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill, minmax(210px, 1fr))',gap:10}}>{CPI_FIELDS.map(field=><button type="button" key={field[0]} className="btn secondary" onClick={()=>openElement(field)} style={{justifyContent:'space-between',padding:'14px 16px',textAlign:'left',height:'auto'}}><span><b style={{display:'block',fontSize:14}}>{field[1]}</b><small className="muted">Weight {field[2]}%</small></span><Plus size={18}/></button>)}</div>
+  </Card>
+  {elModal&&<Modal title={`${elModal[1]} (${elModal[2]}%)`} onClose={()=>{if(!busy)setElModal(null)}}><form className="form-stack" onSubmit={submitElement}><Field label="Select class / share(s)"><div style={{display:'flex',flexWrap:'wrap',gap:6}}><Button type="button" kind="secondary" onClick={()=>setElShares(elShares.length===m.shares.length?[]:m.shares.map(x=>x.symbol))}>{elShares.length===m.shares.length?'Clear all':'Select all'}</Button>{m.shares.map(s=>{const on=elShares.includes(s.symbol);return <button type="button" key={s.symbol} onClick={()=>toggleElShare(s.symbol)} className={`btn ${on?'primary':'secondary'}`} style={{padding:'6px 10px',fontSize:12}}><b>{s.symbol}</b> {shareName(s)}</button>})}</div></Field><Field label="Score (0–100)"><div style={{display:'flex',flexWrap:'wrap',gap:6,alignItems:'center'}}><input type="number" min="0" max="100" step="0.01" required value={elScore} onChange={e=>setElScore(e.target.value)} style={{width:100}}/>{[100,90,80,70,60,50,40].map(v=><Button type="button" key={v} kind={Number(elScore)===v?'primary':'secondary'} onClick={()=>setElScore(String(v))}>{v}</Button>)}</div></Field><Field label="Note / reason"><textarea rows={3} required value={elNote} onChange={e=>setElNote(e.target.value)} placeholder="e.g. Won inter-class competition / Full attendance week"/></Field><Switch label="Publish market signal announcement" value={elSignal} set={setElSignal}/><Button disabled={busy||!elShares.length||elNote.trim().length<2}>{busy?'Saving…':`Add to ${elShares.length} class${elShares.length===1?'':'es'}`}</Button></form></Modal>}
+  <Card title="1. Select target shares" className="below" extra={<><Badge>{selected.length} selected</Badge><Button kind="secondary" onClick={()=>{setSelected(allSelected?[]:m.shares.map(x=>x.symbol));setPreview(null)}}>{allSelected?'Clear all':'Select all shares'}</Button></>}>
    <div style={{display:'flex',flexWrap:'wrap',gap:8}}>{m.shares.map(s=>{const on=selected.includes(s.symbol);return <button type="button" key={s.symbol} onClick={()=>toggle(s.symbol)} className={`btn ${on?'primary':'secondary'}`} style={{padding:'8px 12px',fontSize:13}}><Check size={14} style={{opacity:on?1:0.25}}/><b>{s.symbol}</b><span style={{opacity:0.85}}>{shareName(s)}</span>{s.rating&&<Badge tone="positive">{s.rating}</Badge>}</button>})}</div>
   </Card>
   <div className="grid-market below">

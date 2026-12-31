@@ -223,7 +223,7 @@ export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!d
   return json({ok:true,reversal_id:revId});
  }
  if(path==='clearing/decide'&&method==='POST'){requireRole(actor,'clearing','admin');const id=String(b.id||''),decision=String(b.decision||''),reason=decision==='reject'?String(b.reason||'').trim():null;if(!['approve','reject'].includes(decision)||!/^[-a-f0-9]{36}$/.test(id)||decision==='reject'&&!validText(reason,3,240))err('Select a valid order and provide a rejection reason when required');const order=await one(db,'SELECT * FROM clearing_orders WHERE id=?',id);if(!order)err('Order not found',404);if(order.status!=='pending')err('Order has already been decided',409);try{const r=await run(db,"UPDATE clearing_orders SET status=?,decided_at=?,decided_by=?,reason=? WHERE id=? AND status='pending'",decision==='approve'?'settled':'rejected',now(),actor.id,reason,id);if(!r.meta.changes)err('Order has already been decided',409)}catch(e){if(e.status)throw e;clearingError(e)}return json({order:await one(db,'SELECT *,submitted_at AS created_at FROM clearing_orders WHERE id=?',id)})}
- if(path.startsWith('admin/')){if(['admin/pricing-engine/preview','admin/pricing-engine/apply','admin/share-halt'].includes(path))requireRole(actor,'admin','pricing');else requireRole(actor,'admin');const config=await one(db,'SELECT * FROM config WHERE id=1');if(path==='admin/data'&&method==='GET')return json(await adminData(db));if(path==='admin/launch'&&method==='GET')return json(await launchReadiness(db));if(path==='admin/export'&&method==='GET')return json(await exportRecords(db));if(method!=='POST')err('Not found',404);
+ if(path.startsWith('admin/')){if(['admin/pricing-engine/preview','admin/pricing-engine/apply','admin/pricing-engine/element','admin/share-halt'].includes(path))requireRole(actor,'admin','pricing');else requireRole(actor,'admin');const config=await one(db,'SELECT * FROM config WHERE id=1');if(path==='admin/data'&&method==='GET')return json(await adminData(db));if(path==='admin/launch'&&method==='GET')return json(await launchReadiness(db));if(path==='admin/export'&&method==='GET')return json(await exportRecords(db));if(method!=='POST')err('Not found',404);
  if(path==='admin/launch'){
  if(config.launch_at)err('Campus session has already been initialized',409);
  if(b.confirmation!=='LAUNCH CCX'||!validText(b.password,1,128)||!equal(await passwordHash(b.password,actor.password.split(':')[0]),actor.password))err('Confirm launch with the current administrator password and LAUNCH CCX',403);
@@ -233,6 +233,45 @@ export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!d
  return json({ok:true,launch:await launchReadiness(db)});
  }
  if(path==='admin/price'){let symbol=String(b.symbol),pct=Number(b.percent);if(!symFormat.test(symbol)||!Number.isFinite(pct)||pct===0||Math.abs(pct)>config.max_change||!validText(b.reason,3,240))err('Enter a reason and an adjustment within the permitted limit');let s=await one(db,'SELECT * FROM shares WHERE symbol=?',symbol);if(!s)err('Share not found',404);if(Number(b.expected)!==s.price)err('Price has changed. Refresh and review',409);const p=Math.max(1,Math.round(s.price*(1+pct/100))),sameDay=istDay(s.updated_at)===istDay(now()),base=sameDay?s.previous:s.price;if(Math.abs((p-base)*100/base)>config.max_change+.000001)err('Daily price change limit would be exceeded',409);const t=now();const result=await db.batch([q(db,'UPDATE shares SET price=?,previous=?,opening=?,high=?,low=?,updated_at=? WHERE symbol=? AND price=?',p,base,sameDay?s.opening:base,Math.max(p,sameDay?s.high:base),Math.min(p,sameDay?s.low:base),t,symbol,s.price),q(db,'INSERT INTO price_history(symbol,price,reason,actor,created_at) SELECT ?,?,?,?,? WHERE changes()=1',symbol,p,b.reason.trim(),actor.id,t),q(db,'INSERT INTO audit(actor,action,object,details,created_at) SELECT ?,?,?,?,? WHERE changes()=1',actor.id,'Share price adjusted',symbol,`${s.price} → ${p}: ${b.reason.trim()}`,t),q(db,'INSERT INTO signals(id,title,category,symbol,impact,body,published,created_at,updated_at) SELECT ?,?,?,?,?,?,1,?,? WHERE changes()=1',uuid(),`${symbol} — Price adjustment`,'Price update',symbol,`${pct>0?'+':''}${pct.toFixed(2)}%`,b.reason.trim(),t,t)]);if(!result[0].meta.changes)err('Price has changed. Refresh and review',409);return json({ok:true})}
+ if(path==='admin/pricing-engine/element'&&method==='POST'){
+  const element=String(b.element||'').trim();
+  const allowed=['morning_bliss','academic','overall','attendance','competitions','discipline','achievements'];
+  if(!allowed.includes(element))err('Invalid performance element');
+  const score=Number(b.score);
+  if(!Number.isFinite(score)||score<0||score>100)err('Score must be between 0 and 100');
+  const note=String(b.note||'').trim();
+  if(note.length<2)err('Enter a note for this update');
+  const symbols=Array.isArray(b.symbols)?[...new Set(b.symbols.map(x=>String(x).trim().toUpperCase()).filter(x=>symFormat.test(x)))]:[];
+  if(!symbols.length)err('Select at least one class/share');
+  const cfg=await one(db,'SELECT * FROM config WHERE id=1');
+  const period=String(b.effective_period||istDay(now())).trim().slice(0,40);
+  const batchId=uuid(),t=now(),applied=[];
+  for(const sym of symbols){
+   const share=await one(db,'SELECT * FROM shares WHERE symbol=?',sym);
+   if(!share)continue;
+   const latest=await one(db,'SELECT scores FROM cpi_valuations WHERE symbol=? ORDER BY id DESC LIMIT 1',sym);
+   let baseScores={morning_bliss:75,academic:75,overall:75,attendance:75,competitions:75,discipline:75,achievements:75};
+   if(latest?.scores&&typeof latest.scores==='object'){
+    for(const k of allowed){if(latest.scores[k]!==undefined&&latest.scores[k]!==null)baseScores[k]=Number(latest.scores[k])}
+   }
+   baseScores[element]=Math.round(score*100)/100;
+   const depth=await one(db,"SELECT COALESCE(SUM(CASE WHEN side='buy' THEN remaining_qty ELSE 0 END),0) buy_qty,COALESCE(SUM(CASE WHEN side='sell' THEN remaining_qty ELSE 0 END),0) sell_qty FROM limit_orders WHERE symbol=? AND status IN('open','partial')",sym);
+   const v=computeValuation({share,scores:baseScores,buyQty:depth?.buy_qty||0,sellQty:depth?.sell_qty||0,sentimentScore:0,eventCategory:'none',skipCpiChange:false,pctLimit:cfg.max_change||10});
+   const sameDay=istDay(share.updated_at)===istDay(t),base=sameDay?share.previous:share.price;
+   const stmts=[
+    q(db,'UPDATE shares SET cpi=?,prev_cpi=?,rating=?,reference_price=?,price=?,previous=?,opening=?,high=?,low=?,formula_version=?,updated_at=? WHERE symbol=?',v.new_cpi,v.prev_cpi,v.rating,v.new_fv,v.new_fv,base,sameDay?share.opening:base,Math.max(v.new_fv,sameDay?share.high:base),Math.min(v.new_fv,sameDay?share.low:base),FORMULA_VERSION,t,sym),
+    q(db,'INSERT INTO cpi_valuations(symbol,effective_period,scores,weights,prev_cpi,new_cpi,rating,fr_pct,ds_ratio,ds_pct,sentiment_score,ms_pct,event_category,ce_pct,total_return_pct,prev_fv,new_fv,reason,formula_version,batch_id,actor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',sym,period,JSON.stringify(v.scores),JSON.stringify(v.weights),v.prev_cpi,v.new_cpi,v.rating,v.fr_pct,v.ds_ratio,v.ds_pct,0,0,'none',0,v.total_return_pct,v.prev_fv,v.new_fv,`${element}: ${score} — ${note}`,FORMULA_VERSION,batchId,actor.id,t),
+    q(db,'INSERT INTO price_history(symbol,price,reason,actor,created_at) VALUES(?,?,?,?,?)',sym,v.new_fv,`${element.replace('_',' ')} (${score}) · ${note}`,actor.id,t),
+    audit(db,actor.id,'CPI element updated',sym,`${element}=${score} | CPI ${v.new_cpi.toFixed(2)} (${v.rating}) | ${note}`)
+   ];
+   if(b.publish_signal){
+    stmts.push(q(db,'INSERT INTO signals(id,title,category,symbol,impact,body,published,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)',uuid(),`${sym} — ${element.replace('_',' ')} (${score}/100)`,'Price update',sym,`${v.total_return_pct>=0?'+':''}${v.total_return_pct.toFixed(2)}%`,note,t,t));
+   }
+   await db.batch(stmts);
+   applied.push(v);
+  }
+  return json({ok:true,batch_id:batchId,applied});
+ }
  if(path==='admin/pricing-engine/preview'&&method==='POST'){
   const symbols=Array.isArray(b.symbols)?b.symbols.map(x=>String(x).trim().toUpperCase()).filter(x=>symFormat.test(x)):[];
   if(!symbols.length)err('Select at least one share');
