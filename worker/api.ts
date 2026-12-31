@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { createDbAdapter } from './db';
-import { handlePriceEngineApi } from './price-engine-api';
+import { computeValuation, circuitBand, dsrAdjustment, FORMULA_VERSION } from './pricing-engine';
 const ADMIN_SEED_ID = 'ADMIN786';
 const ADMIN_SEED_HASH = 'f7b0bf057dbb391fd9604800d5739d13:bc4967b808fc539d0de9766b55e04b6c5d3efe08498090cf5d1ce4a9a3060406';
 const now=()=>new Date().toISOString(), istDay=(t)=>new Date(new Date(t).getTime()+19800000).toISOString().slice(0,10), num=(n)=>Number(n), uuid=()=>crypto.randomUUID();
@@ -69,6 +69,19 @@ function clearingError(e){const msg=String(e.message);for(const text of ['Market
 async function addAccount(db,a,actor,config){const trial=a.trial===true;if(trial&&(config.launch_at||!config.demo_login))err('Trial accounts are disabled',409);if(!trial&&actor.mock)err('Change the administrator password before adding actual campus accounts',409);const id=String(a.id||'').trim().toUpperCase(),name=String(a.name||'').trim(),role=a.role;if(!idFormat.test(id)||!validText(name,2,80)||!['student','broker','clearing'].includes(role)||!strongPassword(a.password))err('Enter a valid ID, name, role and password');const cls=role==='student'?Number(a.class):null;if(role==='student'&&(!Number.isInteger(cls)||cls<1||cls>12))err('Select a valid class');if(await one(db,'SELECT id FROM accounts WHERE id=?',id))err('That ID is already registered',409);const balance=role==='student'?config.initial_credit:0;await db.batch([q(db,'INSERT INTO accounts(id,name,alias,role,clearing_access,class,password,balance,initial_credit,mock,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',id,name,role==='student'?'Trader '+uuid().slice(0,8).toUpperCase():null,role==='clearing'?'broker':role,role==='clearing'?1:0,cls,await passwordHash(a.password),balance,balance,trial?1:0,now(),now()),audit(db,actor.id,'Account created',id,role+(trial?' (trial)':' (campus)'))]);return id}
 export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!db)err('Database connection unavailable. Set DATABASE_URL or configure DB binding.',503);await initialize(db,env);const url=new URL(req.url),path=url.pathname.slice(5),method=req.method;let b={};if(method==='POST'){if(req.headers.get('Origin')&&req.headers.get('Origin')!==url.origin)err('Invalid origin',403);if(!req.headers.get('Content-Type')?.startsWith('application/json'))err('JSON request required',415);if(Number(req.headers.get('Content-Length'))>200000)err('Request too large',413);const raw=await req.text();if(raw.length>200000)err('Request too large',413);try{b=JSON.parse(raw);if(!b||Array.isArray(b)||typeof b!=='object')err('Invalid JSON')}catch{err('Invalid JSON')}}else if(method!=='GET')err('Method not allowed',405);const actor=await current(req,db);
  if(path==='market'&&method==='GET')return json(await market(db));if(path==='leaderboard'&&method==='GET')return json(await leaderboard(db,url.searchParams.get('period')==='annual'?'annual':'monthly'));
+ if(path.startsWith('shares/')&&path.endsWith('/breakdown')&&method==='GET'){
+  const sym=decodeURIComponent(path.slice(7,-10)).trim().toUpperCase();
+  if(!symFormat.test(sym))err('Invalid share symbol');
+  const share=await one(db,'SELECT * FROM shares WHERE symbol=?',sym);
+  if(!share)err('Share not found',404);
+  const latest=await one(db,'SELECT * FROM cpi_valuations WHERE symbol=? ORDER BY id DESC LIMIT 1',sym);
+  const valuations=await all(db,'SELECT * FROM cpi_valuations WHERE symbol=? ORDER BY id DESC LIMIT 15',sym);
+  const depth=await one(db,"SELECT COALESCE(SUM(CASE WHEN side='buy' THEN remaining_qty ELSE 0 END),0) buy_qty,COALESCE(SUM(CASE WHEN side='sell' THEN remaining_qty ELSE 0 END),0) sell_qty FROM limit_orders WHERE symbol=? AND status IN('open','partial')",sym);
+  const bids=await all(db,"SELECT limit_price price,SUM(remaining_qty) qty FROM limit_orders WHERE symbol=? AND side='buy' AND status IN('open','partial') GROUP BY limit_price ORDER BY limit_price DESC LIMIT 5",sym);
+  const asks=await all(db,"SELECT limit_price price,SUM(remaining_qty) qty FROM limit_orders WHERE symbol=? AND side='sell' AND status IN('open','partial') GROUP BY limit_price ORDER BY limit_price ASC LIMIT 5",sym);
+  const band=circuitBand(share.previous||share.price,10);
+  return json({share,latest,valuations,dsr:dsrAdjustment(depth?.buy_qty||0,depth?.sell_qty||0),depth:{buy_qty:Number(depth?.buy_qty||0),sell_qty:Number(depth?.sell_qty||0),bids,asks},circuit:band});
+ }
  if(path==='me'&&method==='GET')return json({user:safeAccount(actor)});
  if(path==='login'&&method==='POST'){const id=String(b.id||'').trim().toUpperCase(),role=b.role||'student',pass=String(b.password||'');if(!idFormat.test(id)||pass.length>128||!['admin','broker','student','clearing'].includes(role))err('Invalid credentials',401);const key=await digest(id+'|'+(req.headers.get('CF-Connecting-IP')||'local')),t=Date.now(),window=900000;const att=await one(db,'SELECT * FROM login_attempts WHERE key=?',key);if(att&&att.window>t-window&&att.count>=8)err('Too many attempts. Try again in 15 minutes.',429);await run(db,'INSERT INTO login_attempts(key,count,window) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN window<? THEN 1 ELSE count+1 END,window=CASE WHEN window<? THEN excluded.window ELSE window END',key,t,t-window,t-window);const a=await one(db,'SELECT a.*,c.demo_login,EXISTS(SELECT 1 FROM ccx_trial_accounts t WHERE t.id=a.id) trial_identity FROM accounts a CROSS JOIN config c WHERE a.id=? AND a.role=? AND a.clearing_access=?',id,role==='clearing'?'broker':role,role==='clearing'?1:0);const fake='d17c74de32986bb287107bf4142af47c:'+'0'.repeat(64),saved=a?.password||fake;const hash=await passwordHash(pass,saved.split(':')[0]);if(!a||!a.active||((a.mock||a.trial_identity)&&!a.demo_login)||!equal(hash,saved))err('Invalid credentials or inactive account',401);let token=hex(crypto.getRandomValues(new Uint8Array(32)));await db.batch([q(db,'INSERT INTO sessions(hash,user,expires) VALUES(?,?,?)',await digest(token),a.id,t+28800000),q(db,'DELETE FROM login_attempts WHERE key=?',key),q(db,'DELETE FROM sessions WHERE expires<?',t)]);return json({user:safeAccount(a)},200,{'Set-Cookie':`ccx_session=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=28800`})}
  if(path==='logout'&&method==='POST'){const token=cookie(req);if(token)await run(db,'DELETE FROM sessions WHERE hash=?',await digest(token));return json({ok:true},200,{'Set-Cookie':'ccx_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0'})}
@@ -82,9 +95,105 @@ export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!d
  let existing=await one(db,'SELECT *,submitted_at AS created_at FROM clearing_orders WHERE id=?',id);if(existing){if(!same(existing))err('Order reference already used',409);return json({order:existing,portfolio:await portfolio(db,student.id)})}
  try{await run(db,'INSERT INTO clearing_orders(id,student,broker,symbol,side,qty,price,total,submitted_at) VALUES(?,?,?,?,?,?,?,?,?)',id,student.id,actor.id,symbol,side,qty,price,qty*price,now())}catch(e){const repeat=await one(db,'SELECT *,submitted_at AS created_at FROM clearing_orders WHERE id=?',id);if(!repeat)clearingError(e);if(!same(repeat))err('Order reference already used',409)}
  return json({order:await one(db,'SELECT *,submitted_at AS created_at FROM clearing_orders WHERE id=?',id),portfolio:await portfolio(db,student.id)})}
- if(path==='clearing/data'&&method==='GET'){requireRole(actor,'clearing','admin');return json(await clearingData(db))}
+ if(path==='clearing/data'&&method==='GET'){requireRole(actor,'clearing','admin');const base=await clearingData(db);const matches=await all(db,"SELECT mt.*,bs.name buyer_name,ss.name seller_name,a.name decider_name FROM matched_trades mt JOIN accounts bs ON bs.id=mt.buyer_id JOIN accounts ss ON ss.id=mt.seller_id LEFT JOIN accounts a ON a.id=mt.decided_by ORDER BY CASE mt.settlement_status WHEN 'pending_clearing' THEN 0 ELSE 1 END,mt.created_at DESC LIMIT 500");return json({...base,matches})}
+ if(path==='limit-order'&&method==='POST'){
+  requireRole(actor,'broker');
+  const student=await one(db,"SELECT id,name,password,balance,active FROM accounts WHERE id=? AND role='student' AND active=1",String(b.student||'').trim().toUpperCase());
+  const pass=String(b.password||'');
+  if(!student||!pass||!equal(await passwordHash(pass,student.password.split(':')[0]),student.password))err('Verify student ID and password first',403);
+  const sym=String(b.symbol||'').trim().toUpperCase(),side=String(b.side||'').toLowerCase(),qty=Number(b.qty),limitPrice=Number(b.limit_price);
+  if(!symFormat.test(sym)||!['buy','sell'].includes(side)||!Number.isInteger(qty)||qty<1||qty>10000||!Number.isSafeInteger(limitPrice)||limitPrice<100)err('Enter a valid symbol, side, quantity, and limit price');
+  const cfg=await one(db,'SELECT * FROM config WHERE id=1');
+  if(marketStatus(cfg)!=='open')err('Market is not open',409);
+  if(qty>cfg.max_order)err('Order limit exceeded',409);
+  const share=await one(db,'SELECT * FROM shares WHERE symbol=?',sym);
+  if(!share||!share.active||share.halted)err('Share is suspended or temporarily halted',409);
+  const band=circuitBand(share.previous||share.price,cfg.max_change||10);
+  if(limitPrice<band.low||limitPrice>band.high)err(`Limit price must be within ±${cfg.max_change||10}% circuit band (₹${(band.low/100).toFixed(2)} – ₹${(band.high/100).toFixed(2)})`,409);
+  const needCash=side==='buy'?qty*limitPrice:0;
+  if(side==='buy'){
+   const resCash=(await one(db,"SELECT COALESCE(SUM(reserved_cash),0) n FROM limit_orders WHERE account_id=? AND side='buy' AND status IN('open','partial')",student.id)).n;
+   const pendBuy=(await one(db,"SELECT COALESCE(SUM(total),0) n FROM clearing_orders WHERE student=? AND side='buy' AND status='pending'",student.id)).n;
+   if(Number(student.balance)-Number(resCash)-Number(pendBuy)<needCash)err('Insufficient available balance for limit order',409);
+  }else{
+   const held=Number((await one(db,'SELECT COALESCE(qty,0) n FROM holdings WHERE student=? AND symbol=?',student.id,sym))?.n||0);
+   const resQty=Number((await one(db,"SELECT COALESCE(SUM(reserved_qty),0) n FROM limit_orders WHERE account_id=? AND symbol=? AND side='sell' AND status IN('open','partial')",student.id,sym))?.n||0);
+   const pendSell=Number((await one(db,"SELECT COALESCE(SUM(qty),0) n FROM clearing_orders WHERE student=? AND symbol=? AND side='sell' AND status='pending'",student.id,sym))?.n||0);
+   if(held-resQty-pendSell<qty)err('Insufficient available shares for sell limit order',409);
+  }
+  const orderId=uuid(),t=now();
+  await db.batch([
+   q(db,'INSERT INTO limit_orders(id,account_id,broker_id,symbol,side,limit_price,qty,filled_qty,remaining_qty,status,reserved_cash,reserved_qty,created_at,updated_at) VALUES(?,?,?,?,?,?,?,0,?,?,?,?,?,?)',orderId,student.id,actor.id,sym,side,limitPrice,qty,qty,'open',needCash,side==='sell'?qty:0,t,t),
+   audit(db,actor.id,'Limit order placed',orderId,`${side} ${qty} ${sym} @ ${limitPrice}`)
+  ]);
+  // Run price-time priority matching against opposite resting orders
+  let rem=qty,matches=[];
+  const opposite=side==='buy'
+   ? await all(db,"SELECT * FROM limit_orders WHERE symbol=? AND side='sell' AND status IN('open','partial') AND account_id!=? AND limit_price<=? ORDER BY limit_price ASC, seq ASC LIMIT 50",sym,student.id,limitPrice)
+   : await all(db,"SELECT * FROM limit_orders WHERE symbol=? AND side='buy' AND status IN('open','partial') AND account_id!=? AND limit_price>=? ORDER BY limit_price DESC, seq ASC LIMIT 50",sym,student.id,limitPrice);
+  for(const rest of opposite){
+   if(rem<=0)break;
+   const fillQty=Math.min(rem,Number(rest.remaining_qty));
+   if(fillQty<=0)continue;
+   const execPrice=Number(rest.limit_price); // resting order's price
+   const buyOrd=side==='buy'?{id:orderId,account_id:student.id}:{id:rest.id,account_id:rest.account_id};
+   const sellOrd=side==='sell'?{id:orderId,account_id:student.id}:{id:rest.id,account_id:rest.account_id};
+   const tradeId='TRD-'+uuid().slice(0,8).toUpperCase();
+   const nextRestRem=Number(rest.remaining_qty)-fillQty;
+   const nextRestFilled=Number(rest.filled_qty)+fillQty;
+   const nextRestStatus=nextRestRem===0?'filled':'partial';
+   rem-=fillQty;
+   const nextIncRem=rem,nextIncFilled=qty-rem,nextIncStatus=rem===0?'filled':'partial';
+   await db.batch([
+    q(db,'INSERT INTO matched_trades(id,symbol,buy_order_id,sell_order_id,buyer_id,seller_id,qty,price,total,settlement_status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',tradeId,sym,buyOrd.id,sellOrd.id,buyOrd.account_id,sellOrd.account_id,fillQty,execPrice,fillQty*execPrice,'pending_clearing',t),
+    q(db,'UPDATE limit_orders SET filled_qty=?,remaining_qty=?,status=?,updated_at=? WHERE id=?',nextRestFilled,nextRestRem,nextRestStatus,t,rest.id),
+    q(db,'UPDATE limit_orders SET filled_qty=?,remaining_qty=?,status=?,updated_at=? WHERE id=?',nextIncFilled,nextIncRem,nextIncStatus,t,orderId),
+    q(db,'UPDATE shares SET ltp=?,updated_at=? WHERE symbol=?',execPrice,t,sym),
+    audit(db,'MATCH_ENGINE','Trade matched',tradeId,`${sym} ${fillQty} @ ${execPrice} (resting ${rest.id.slice(0,8)})`)
+   ]);
+   matches.push({id:tradeId,qty:fillQty,price:execPrice,total:fillQty*execPrice});
+  }
+  return json({order_id:orderId,remaining_qty:rem,matches,portfolio:await portfolio(db,student.id)});
+ }
+ if(path==='clearing/settle-match'&&method==='POST'){
+  requireRole(actor,'clearing','admin');
+  const tradeId=String(b.id||'').trim(),decision=String(b.decision||'');
+  if(!['settle','reverse'].includes(decision))err('Invalid settlement action');
+  const mt=await one(db,'SELECT * FROM matched_trades WHERE id=?',tradeId);
+  if(!mt)err('Matched trade not found',404);
+  if(decision==='settle'){
+   if(mt.settlement_status!=='pending_clearing')err('Trade is not pending settlement',409);
+   const buyer=await one(db,'SELECT balance FROM accounts WHERE id=?',mt.buyer_id);
+   const sellHold=await one(db,'SELECT qty,cost FROM holdings WHERE student=? AND symbol=?',mt.seller_id,mt.symbol);
+   if(!buyer||Number(buyer.balance)<Number(mt.total))err('Buyer has insufficient balance to settle',409);
+   if(!sellHold||Number(sellHold.qty)<Number(mt.qty))err('Seller has insufficient shares to settle',409);
+   const settlementId='STL-'+uuid().slice(0,8).toUpperCase(),t=now();
+   const total=Number(mt.total),qty=Number(mt.qty);
+   const newSellCost=Number(sellHold.qty)===qty?0:Math.round(Number(sellHold.cost)*(Number(sellHold.qty)-qty)/Number(sellHold.qty));
+   await db.batch([
+    q(db,'UPDATE accounts SET balance=balance-?,updated_at=? WHERE id=?',total,t,mt.buyer_id),
+    q(db,'UPDATE accounts SET balance=balance+?,updated_at=? WHERE id=?',total,t,mt.seller_id),
+    q(db,'UPDATE holdings SET qty=qty-?,cost=? WHERE student=? AND symbol=?',qty,newSellCost,mt.seller_id,mt.symbol),
+    q(db,'INSERT INTO holdings(student,symbol,qty,cost) VALUES(?,?,?,?) ON CONFLICT(student,symbol) DO UPDATE SET qty=holdings.qty+?,cost=holdings.cost+?',mt.buyer_id,mt.symbol,qty,total,qty,total),
+    q(db,'UPDATE limit_orders SET reserved_cash=GREATEST(0,reserved_cash-?) WHERE id=?',total,mt.buy_order_id),
+    q(db,'UPDATE limit_orders SET reserved_qty=GREATEST(0,reserved_qty-?) WHERE id=?',qty,mt.sell_order_id),
+    q(db,"UPDATE matched_trades SET settlement_status='settled',settlement_id=?,decided_by=?,settled_at=? WHERE id=? AND settlement_status='pending_clearing'",settlementId,actor.id,t,tradeId),
+    audit(db,actor.id,'Match settled',settlementId,`${mt.symbol} ${qty} @ ${mt.price} | ${mt.buyer_id} ← ${mt.seller_id}`)
+   ]);
+   return json({ok:true,settlement_id:settlementId});
+  }
+  const reason=String(b.reason||'').trim();
+  if(reason.length<3)err('Enter a reversal reason (3+ characters)');
+  const revId='REV-'+uuid().slice(0,8).toUpperCase(),t=now();
+  await db.batch([
+   q(db,'INSERT INTO ledger_reversals(id,trade_id,reason,actor,created_at) VALUES(?,?,?,?,?)',revId,tradeId,reason,actor.id,t),
+   q(db,"UPDATE matched_trades SET settlement_status='reversed',decided_by=?,settled_at=? WHERE id=?",actor.id,t,tradeId),
+   audit(db,actor.id,'Trade reversed',tradeId,reason)
+  ]);
+  return json({ok:true,reversal_id:revId});
+ }
  if(path==='clearing/decide'&&method==='POST'){requireRole(actor,'clearing','admin');const id=String(b.id||''),decision=String(b.decision||''),reason=decision==='reject'?String(b.reason||'').trim():null;if(!['approve','reject'].includes(decision)||!/^[-a-f0-9]{36}$/.test(id)||decision==='reject'&&!validText(reason,3,240))err('Select a valid order and provide a rejection reason when required');const order=await one(db,'SELECT * FROM clearing_orders WHERE id=?',id);if(!order)err('Order not found',404);if(order.status!=='pending')err('Order has already been decided',409);try{const r=await run(db,"UPDATE clearing_orders SET status=?,decided_at=?,decided_by=?,reason=? WHERE id=? AND status='pending'",decision==='approve'?'settled':'rejected',now(),actor.id,reason,id);if(!r.meta.changes)err('Order has already been decided',409)}catch(e){if(e.status)throw e;clearingError(e)}return json({order:await one(db,'SELECT *,submitted_at AS created_at FROM clearing_orders WHERE id=?',id)})}
- if(path.startsWith('admin/')){requireRole(actor,'admin');if(path.startsWith('admin/pe/'))return handlePriceEngineApi(path,method,b,url,db,actor,json);const config=await one(db,'SELECT * FROM config WHERE id=1');if(path==='admin/data'&&method==='GET')return json(await adminData(db));if(path==='admin/launch'&&method==='GET')return json(await launchReadiness(db));if(path==='admin/export'&&method==='GET')return json(await exportRecords(db));if(method!=='POST')err('Not found',404);
+ if(path.startsWith('admin/')){requireRole(actor,'admin');const config=await one(db,'SELECT * FROM config WHERE id=1');if(path==='admin/data'&&method==='GET')return json(await adminData(db));if(path==='admin/launch'&&method==='GET')return json(await launchReadiness(db));if(path==='admin/export'&&method==='GET')return json(await exportRecords(db));if(method!=='POST')err('Not found',404);
  if(path==='admin/launch'){
  if(config.launch_at)err('Campus session has already been initialized',409);
  if(b.confirmation!=='LAUNCH CCX'||!validText(b.password,1,128)||!equal(await passwordHash(b.password,actor.password.split(':')[0]),actor.password))err('Confirm launch with the current administrator password and LAUNCH CCX',403);
@@ -94,6 +203,58 @@ export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!d
  return json({ok:true,launch:await launchReadiness(db)});
  }
  if(path==='admin/price'){let symbol=String(b.symbol),pct=Number(b.percent);if(!symFormat.test(symbol)||!Number.isFinite(pct)||pct===0||Math.abs(pct)>config.max_change||!validText(b.reason,3,240))err('Enter a reason and an adjustment within the permitted limit');let s=await one(db,'SELECT * FROM shares WHERE symbol=?',symbol);if(!s)err('Share not found',404);if(Number(b.expected)!==s.price)err('Price has changed. Refresh and review',409);const p=Math.max(1,Math.round(s.price*(1+pct/100))),sameDay=istDay(s.updated_at)===istDay(now()),base=sameDay?s.previous:s.price;if(Math.abs((p-base)*100/base)>config.max_change+.000001)err('Daily price change limit would be exceeded',409);const t=now();const result=await db.batch([q(db,'UPDATE shares SET price=?,previous=?,opening=?,high=?,low=?,updated_at=? WHERE symbol=? AND price=?',p,base,sameDay?s.opening:base,Math.max(p,sameDay?s.high:base),Math.min(p,sameDay?s.low:base),t,symbol,s.price),q(db,'INSERT INTO price_history(symbol,price,reason,actor,created_at) SELECT ?,?,?,?,? WHERE changes()=1',symbol,p,b.reason.trim(),actor.id,t),q(db,'INSERT INTO audit(actor,action,object,details,created_at) SELECT ?,?,?,?,? WHERE changes()=1',actor.id,'Share price adjusted',symbol,`${s.price} → ${p}: ${b.reason.trim()}`,t),q(db,'INSERT INTO signals(id,title,category,symbol,impact,body,published,created_at,updated_at) SELECT ?,?,?,?,?,?,1,?,? WHERE changes()=1',uuid(),`${symbol} — Price adjustment`,'Price update',symbol,`${pct>0?'+':''}${pct.toFixed(2)}%`,b.reason.trim(),t,t)]);if(!result[0].meta.changes)err('Price has changed. Refresh and review',409);return json({ok:true})}
+ if(path==='admin/pricing-engine/preview'&&method==='POST'){
+  const symbols=Array.isArray(b.symbols)?b.symbols.map(x=>String(x).trim().toUpperCase()).filter(x=>symFormat.test(x)):[];
+  if(!symbols.length)err('Select at least one share');
+  const cfg=await one(db,'SELECT * FROM config WHERE id=1');
+  const results=[];
+  for(const sym of symbols){
+   const share=await one(db,'SELECT * FROM shares WHERE symbol=?',sym);
+   if(!share)continue;
+   const depth=await one(db,"SELECT COALESCE(SUM(CASE WHEN side='buy' THEN remaining_qty ELSE 0 END),0) buy_qty,COALESCE(SUM(CASE WHEN side='sell' THEN remaining_qty ELSE 0 END),0) sell_qty FROM limit_orders WHERE symbol=? AND status IN('open','partial')",sym);
+   results.push(computeValuation({share,scores:b.scores,buyQty:depth?.buy_qty||0,sellQty:depth?.sell_qty||0,sentimentScore:Number(b.sentiment_score||0),eventCategory:b.event_category||'none',skipCpiChange:!!b.skip_cpi_change,pctLimit:cfg.max_change||10}));
+  }
+  return json({results});
+ }
+ if(path==='admin/pricing-engine/apply'&&method==='POST'){
+  const symbols=Array.isArray(b.symbols)?[...new Set(b.symbols.map(x=>String(x).trim().toUpperCase()).filter(x=>symFormat.test(x)))]:[];
+  if(!symbols.length)err('Select at least one share');
+  const reason=String(b.reason||'').trim();
+  if(reason.length<3)err('Enter a reason for this valuation update');
+  const period=String(b.effective_period||istDay(now())).trim().slice(0,40);
+  const cfg=await one(db,'SELECT * FROM config WHERE id=1');
+  const batchId=uuid(),t=now(),applied=[];
+  for(const sym of symbols){
+   const share=await one(db,'SELECT * FROM shares WHERE symbol=?',sym);
+   if(!share)continue;
+   const depth=await one(db,"SELECT COALESCE(SUM(CASE WHEN side='buy' THEN remaining_qty ELSE 0 END),0) buy_qty,COALESCE(SUM(CASE WHEN side='sell' THEN remaining_qty ELSE 0 END),0) sell_qty FROM limit_orders WHERE symbol=? AND status IN('open','partial')",sym);
+   const v=computeValuation({share,scores:b.scores,buyQty:depth?.buy_qty||0,sellQty:depth?.sell_qty||0,sentimentScore:Number(b.sentiment_score||0),eventCategory:b.event_category||'none',skipCpiChange:!!b.skip_cpi_change,pctLimit:cfg.max_change||10});
+   const sameDay=istDay(share.updated_at)===istDay(t),base=sameDay?share.previous:share.price;
+   const stmts=[
+    q(db,'UPDATE shares SET cpi=?,prev_cpi=?,rating=?,reference_price=?,price=?,previous=?,opening=?,high=?,low=?,formula_version=?,updated_at=? WHERE symbol=?',v.new_cpi,v.prev_cpi,v.rating,v.new_fv,v.new_fv,base,sameDay?share.opening:base,Math.max(v.new_fv,sameDay?share.high:base),Math.min(v.new_fv,sameDay?share.low:base),FORMULA_VERSION,t,sym),
+    q(db,'INSERT INTO cpi_valuations(symbol,effective_period,scores,weights,prev_cpi,new_cpi,rating,fr_pct,ds_ratio,ds_pct,sentiment_score,ms_pct,event_category,ce_pct,total_return_pct,prev_fv,new_fv,reason,formula_version,batch_id,actor,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',sym,period,JSON.stringify(v.scores||{}),JSON.stringify(v.weights),v.prev_cpi,v.new_cpi,v.rating,v.fr_pct,v.ds_ratio,v.ds_pct,v.sentiment_score,v.ms_pct,v.event_category,v.ce_pct,v.total_return_pct,v.prev_fv,v.new_fv,reason,FORMULA_VERSION,batchId,actor.id,t),
+    q(db,'INSERT INTO price_history(symbol,price,reason,actor,created_at) VALUES(?,?,?,?,?)',sym,v.new_fv,`CPI ${v.new_cpi.toFixed(2)} (${v.rating}) · ${reason}`,actor.id,t),
+    audit(db,actor.id,'CPI valuation published',sym,`CPI ${v.new_cpi.toFixed(2)} (${v.rating}) | ${v.total_return_pct>=0?'+':''}${v.total_return_pct}% | ${v.prev_fv} → ${v.new_fv}`)
+   ];
+   if(b.publish_signal){
+    stmts.push(q(db,'INSERT INTO signals(id,title,category,symbol,impact,body,published,created_at,updated_at) VALUES(?,?,?,?,?,?,1,?,?)',uuid(),`${sym} — CPI ${v.new_cpi.toFixed(2)} (${v.rating})`,'Price update',sym,`${v.total_return_pct>=0?'+':''}${v.total_return_pct.toFixed(2)}%`,reason,t,t));
+   }
+   await db.batch(stmts);
+   applied.push(v);
+  }
+  return json({ok:true,batch_id:batchId,applied});
+ }
+ if(path==='admin/share-halt'&&method==='POST'){
+  const symbols=Array.isArray(b.symbols)?b.symbols.map(x=>String(x).trim().toUpperCase()).filter(x=>symFormat.test(x)):[String(b.symbol||'').trim().toUpperCase()].filter(x=>symFormat.test(x));
+  if(!symbols.length||typeof b.halted!=='boolean')err('Select share(s) and halt status');
+  const stmts=[];
+  for(const sym of symbols){
+   stmts.push(q(db,'UPDATE shares SET halted=?,updated_at=? WHERE symbol=?',b.halted?1:0,now(),sym));
+   stmts.push(audit(db,actor.id,b.halted?'Share halted':'Share resumed',sym));
+  }
+  await db.batch(stmts);
+  return json({ok:true});
+ }
  if(path==='admin/share-status'){const sym=String(b.symbol||'').trim().toUpperCase();if(!symFormat.test(sym)||typeof b.active!=='boolean')err('Invalid share');await db.batch([q(db,'UPDATE shares SET active=? WHERE symbol=?',b.active?1:0,sym),audit(db,actor.id,b.active?'Share activated':'Share suspended',sym)]);return json({ok:true})}
  if(path==='admin/share-create'){const sym=String(b.symbol||'').trim().toUpperCase(),name=String(b.name||'').trim(),cls=b.class===''||b.class===null||b.class===undefined?null:Number(b.class),price=Number(b.price);if(!symFormat.test(sym))err('Symbol must be 2–16 letters, numbers, _ or -');if(!validText(name,2,60))err('Enter a share name (2–60 characters)');if(cls!==null&&(!Number.isInteger(cls)||cls<1||cls>999))err('Class/group must be a number between 1 and 999');if(!Number.isSafeInteger(price)||price<100||price>1000000000)err('Opening price must be between 1 and 10,000,000 CC');if(await one(db,'SELECT symbol FROM shares WHERE symbol=?',sym))err('A share with that symbol already exists',409);const t=now();await db.batch([q(db,'INSERT INTO shares(symbol,name,class,price,previous,opening,high,low,active,updated_at) VALUES(?,?,?,?,?,?,?,?,1,?)',sym,name,cls,price,price,price,price,price,t),q(db,'INSERT INTO price_history(symbol,price,reason,actor,created_at) VALUES(?,?,?,?,?)',sym,price,'Initial listing',actor.id,t),audit(db,actor.id,'Share created',sym,`${name} @ ${price}`)]);return json({ok:true,symbol:sym})}
  if(path==='admin/share-edit'){const sym=String(b.symbol||'').trim().toUpperCase(),name=String(b.name||'').trim(),cls=b.class===''||b.class===null||b.class===undefined?null:Number(b.class),price=b.price===undefined||b.price===null||b.price===''?null:Number(b.price);if(!symFormat.test(sym))err('Invalid share symbol');if(!validText(name,2,60))err('Enter a share name (2–60 characters)');if(cls!==null&&(!Number.isInteger(cls)||cls<1||cls>999))err('Class/group must be a number between 1 and 999');const existing=await one(db,'SELECT * FROM shares WHERE symbol=?',sym);if(!existing)err('Share not found',404);if(price!==null&&(!Number.isSafeInteger(price)||price<100||price>1000000000))err('Price must be between 1 and 10,000,000 CC');const t=now();const nextPrice=price!==null?price:existing.price;const batch=[q(db,'UPDATE shares SET name=?,class=?,price=?,high=GREATEST(high,?),low=LEAST(low,?),updated_at=? WHERE symbol=?',name,cls,nextPrice,nextPrice,nextPrice,t,sym),audit(db,actor.id,'Share updated',sym,`${name}${price!==null&&price!==existing.price?` | price ${existing.price} → ${nextPrice}`:''}`)];if(price!==null&&price!==existing.price)batch.push(q(db,'INSERT INTO price_history(symbol,price,reason,actor,created_at) VALUES(?,?,?,?,?)',sym,nextPrice,String(b.reason||'Admin price update').trim().slice(0,240),actor.id,t));await db.batch(batch);return json({ok:true})}
