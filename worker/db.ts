@@ -32,6 +32,11 @@ function normalizeRow(row: any) {
       'launch_price', 'expires', 'window_ms', 'n', 'qty', 'count', 'class',
       'active', 'mock', 'clearing_access', 'max_order', 'max_change', 'scheduled',
       'demo_login', 'initialized', 'published', 'archived', 'seed', 'trial_identity',
+      'prev_fundamental', 'raw_value', 'final_value', 'published_value', 'ltp_at_calc',
+      'price_diff', 'fundamental_bps', 'ds_bps', 'sentiment_bps', 'event_bps', 'total_bps',
+      'limit_bps', 'buy_qty', 'sell_qty', 'version', 'config_version', 'cpi_multiplier_bps',
+      'max_move_bps', 'limit_applied', 'acknowledged', 'overlap_warning',
+      'enable_cpi', 'enable_demand_supply', 'enable_sentiment', 'enable_events', 'adjustment_bps',
     ].includes(k)) {
       out[k] = Number(v);
     } else if (k === 'trial_identity') {

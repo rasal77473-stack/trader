@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { createDbAdapter } from './db';
+import { handlePriceEngineApi } from './price-engine-api';
 const ADMIN_SEED_ID = 'ADMIN786';
 const ADMIN_SEED_HASH = 'f7b0bf057dbb391fd9604800d5739d13:bc4967b808fc539d0de9766b55e04b6c5d3efe08498090cf5d1ce4a9a3060406';
 const now=()=>new Date().toISOString(), istDay=(t)=>new Date(new Date(t).getTime()+19800000).toISOString().slice(0,10), num=(n)=>Number(n), uuid=()=>crypto.randomUUID();
@@ -83,7 +84,7 @@ export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!d
  return json({order:await one(db,'SELECT *,submitted_at AS created_at FROM clearing_orders WHERE id=?',id),portfolio:await portfolio(db,student.id)})}
  if(path==='clearing/data'&&method==='GET'){requireRole(actor,'clearing','admin');return json(await clearingData(db))}
  if(path==='clearing/decide'&&method==='POST'){requireRole(actor,'clearing','admin');const id=String(b.id||''),decision=String(b.decision||''),reason=decision==='reject'?String(b.reason||'').trim():null;if(!['approve','reject'].includes(decision)||!/^[-a-f0-9]{36}$/.test(id)||decision==='reject'&&!validText(reason,3,240))err('Select a valid order and provide a rejection reason when required');const order=await one(db,'SELECT * FROM clearing_orders WHERE id=?',id);if(!order)err('Order not found',404);if(order.status!=='pending')err('Order has already been decided',409);try{const r=await run(db,"UPDATE clearing_orders SET status=?,decided_at=?,decided_by=?,reason=? WHERE id=? AND status='pending'",decision==='approve'?'settled':'rejected',now(),actor.id,reason,id);if(!r.meta.changes)err('Order has already been decided',409)}catch(e){if(e.status)throw e;clearingError(e)}return json({order:await one(db,'SELECT *,submitted_at AS created_at FROM clearing_orders WHERE id=?',id)})}
- if(path.startsWith('admin/')){requireRole(actor,'admin');const config=await one(db,'SELECT * FROM config WHERE id=1');if(path==='admin/data'&&method==='GET')return json(await adminData(db));if(path==='admin/launch'&&method==='GET')return json(await launchReadiness(db));if(path==='admin/export'&&method==='GET')return json(await exportRecords(db));if(method!=='POST')err('Not found',404);
+ if(path.startsWith('admin/')){requireRole(actor,'admin');if(path.startsWith('admin/pe/'))return handlePriceEngineApi(path,method,b,url,db,actor,json);const config=await one(db,'SELECT * FROM config WHERE id=1');if(path==='admin/data'&&method==='GET')return json(await adminData(db));if(path==='admin/launch'&&method==='GET')return json(await launchReadiness(db));if(path==='admin/export'&&method==='GET')return json(await exportRecords(db));if(method!=='POST')err('Not found',404);
  if(path==='admin/launch'){
  if(config.launch_at)err('Campus session has already been initialized',409);
  if(b.confirmation!=='LAUNCH CCX'||!validText(b.password,1,128)||!equal(await passwordHash(b.password,actor.password.split(':')[0]),actor.password))err('Confirm launch with the current administrator password and LAUNCH CCX',403);
