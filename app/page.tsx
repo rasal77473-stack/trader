@@ -86,7 +86,7 @@ function cpiRating(v){if(v>=95)return 'AAA+';if(v>=90)return 'AAA';if(v>=85)retu
 function PricingEnginePage({m,a,mutate,toast}){
  const [selected,setSelected]=useState(m.shares[0]?[m.shares[0].symbol]:[]);
  const [scores,setScores]=useState({morning_bliss:'85',academic:'90',overall:'82',attendance:'95',competitions:'80',discipline:'88',achievements:'90'});
- const [sent,setSent]=useState(0),[event,setEvent]=useState('none'),[skipCpi,setSkipCpi]=useState(false);
+ const [sent,setSent]=useState(0),[event,setEvent]=useState('none'),[skipCpi,setSkipCpi]=useState(false),[dsMode,setDsMode]=useState('auto'),[dsCustom,setDsCustom]=useState('0');
  const [period,setPeriod]=useState(new Date().toISOString().slice(0,10)),[reason,setReason]=useState(''),[publishSig,setPublishSig]=useState(true);
  const [preview,setPreview]=useState(null),[busy,setBusy]=useState(false);
  const allSelected=m.shares.length>0&&selected.length===m.shares.length;
@@ -96,13 +96,13 @@ function PricingEnginePage({m,a,mutate,toast}){
  async function runPreview(){
   if(!selected.length){toast('Select at least one share',true);return}
   setBusy(true);
-  try{const r=await api('admin/pricing-engine/preview',{symbols:selected,scores,sentiment_score:sent,event_category:event,skip_cpi_change:skipCpi});setPreview(r.results)}catch(e){toast(e.message,true)}finally{setBusy(false)}
+  try{const r=await api('admin/pricing-engine/preview',{symbols:selected,scores,ds_override:dsMode==='manual'?Number(dsCustom):null,sentiment_score:sent,event_category:event,skip_cpi_change:skipCpi});setPreview(r.results)}catch(e){toast(e.message,true)}finally{setBusy(false)}
  }
  async function publish(e){
   e.preventDefault();
   if(!selected.length){toast('Select at least one share',true);return}
   setBusy(true);
-  const ok=await mutate('admin/pricing-engine/apply',{symbols:selected,scores,sentiment_score:sent,event_category:event,skip_cpi_change:skipCpi,effective_period:period,reason,publish_signal:publishSig},`Applied to ${selected.length} share${selected.length===1?'':'s'}`);
+  const ok=await mutate('admin/pricing-engine/apply',{symbols:selected,scores,ds_override:dsMode==='manual'?Number(dsCustom):null,sentiment_score:sent,event_category:event,skip_cpi_change:skipCpi,effective_period:period,reason,publish_signal:publishSig},`Applied to ${selected.length} share${selected.length===1?'':'s'}`);
   setBusy(false);
   if(ok){setPreview(null);setReason('')}
  }
@@ -122,7 +122,8 @@ function PricingEnginePage({m,a,mutate,toast}){
     <Card title="3. Engine 3 — Pricing Engine (FR + DS + MS + CE)" className="below">
      <form className="form-stack" onSubmit={publish}>
       <div className="metric-row"><span>Fundamental Return (FR)</span><strong>Every 1 pt CPI = +0.5%</strong></div>
-      <div className="metric-row"><span>Demand / Supply (DS)</span><strong>Auto-calculated from open limit orders</strong></div>
+      <div className="metric-row"><span>Demand / Supply (DS)</span><strong>{dsMode==='auto'?'Auto from open limit orders':`Manual override (${Number(dsCustom)>=0?'+':''}${Number(dsCustom).toFixed(2)}%)`}</strong></div>
+      <Field label="Demand / Supply Adjustment (DS)"><div style={{display:'flex',flexWrap:'wrap',gap:6}}><Button type="button" kind={dsMode==='auto'?'primary':'secondary'} onClick={()=>{setDsMode('auto');setPreview(null)}}>Auto (DSR)</Button>{[2,1.5,0.5,0,-0.5,-1.5,-2].map(v=><Button type="button" key={v} kind={dsMode==='manual'&&Number(dsCustom)===v?'primary':'secondary'} onClick={()=>{setDsMode('manual');setDsCustom(String(v));setPreview(null)}}>{v>0?`+${v}%`:`${v}%`}</Button>)}<input type="number" step="0.1" min="-10" max="10" value={dsCustom} onChange={e=>{setDsMode('manual');setDsCustom(e.target.value);setPreview(null)}} style={{width:84}} aria-label="Custom DS %"/></div></Field>
       <Field label="Market Sentiment (MS)"><div style={{display:'flex',flexWrap:'wrap',gap:6}}>{SENT_OPTIONS.map(([v,lbl])=><Button type="button" key={v} kind={sent===v?'primary':'secondary'} onClick={()=>{setSent(v);setPreview(null)}}>{lbl}</Button>)}</div></Field>
       <Field label="Corporate Event (CE)"><div style={{display:'flex',flexWrap:'wrap',gap:6}}>{EVT_OPTIONS.map(([v,lbl])=><Button type="button" key={v} kind={event===v?'primary':'secondary'} onClick={()=>{setEvent(v);setPreview(null)}}>{lbl}</Button>)}</div></Field>
       <div className="two-fields"><Field label="Effective period" value={period} onChange={e=>setPeriod(e.target.value)} required/><Field label="Valuation reason" value={reason} onChange={e=>setReason(e.target.value)} required placeholder="e.g. Weekly CPI & performance review"/></div>

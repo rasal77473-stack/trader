@@ -130,6 +130,7 @@ export function computeValuation({
   scores,
   buyQty = 0,
   sellQty = 0,
+  dsOverride = null,
   sentimentScore = 0,
   eventCategory = 'none',
   skipCpiChange = false,
@@ -148,7 +149,14 @@ export function computeValuation({
     frPct = prevCpi !== null ? Math.round((cpiData.cpi - prevCpi) * 0.5 * 1000) / 1000 : 0;
   }
 
-  const ds = dsrAdjustment(buyQty, sellQty);
+  let ds = dsrAdjustment(buyQty, sellQty);
+  if (dsOverride !== null && dsOverride !== '' && dsOverride !== undefined) {
+    const ov = Number(dsOverride);
+    if (!Number.isFinite(ov) || ov < -10 || ov > 10) {
+      throw Object.assign(new Error('Manual DS adjustment must be between -10% and +10%'), { status: 400 });
+    }
+    ds = { ratio: ds.ratio, pct: Math.round(ov * 1000) / 1000, label: 'Manual override' };
+  }
   const msPct = sentimentAdjustment(sentimentScore);
   const ce = eventAdjustment(eventCategory);
   const totalReturnPct = Math.round((frPct + ds.pct + msPct + ce.pct) * 1000) / 1000;

@@ -246,7 +246,7 @@ export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!d
    const share=await one(db,'SELECT * FROM shares WHERE symbol=?',sym);
    if(!share)continue;
    const depth=await one(db,"SELECT COALESCE(SUM(CASE WHEN side='buy' THEN remaining_qty ELSE 0 END),0) buy_qty,COALESCE(SUM(CASE WHEN side='sell' THEN remaining_qty ELSE 0 END),0) sell_qty FROM limit_orders WHERE symbol=? AND status IN('open','partial')",sym);
-   results.push(computeValuation({share,scores:b.scores,buyQty:depth?.buy_qty||0,sellQty:depth?.sell_qty||0,sentimentScore:Number(b.sentiment_score||0),eventCategory:b.event_category||'none',skipCpiChange:!!b.skip_cpi_change,pctLimit:cfg.max_change||10}));
+   results.push(computeValuation({share,scores:b.scores,buyQty:depth?.buy_qty||0,sellQty:depth?.sell_qty||0,dsOverride:b.ds_override??null,sentimentScore:Number(b.sentiment_score||0),eventCategory:b.event_category||'none',skipCpiChange:!!b.skip_cpi_change,pctLimit:cfg.max_change||10}));
   }
   return json({results});
  }
@@ -262,7 +262,7 @@ export async function handleApi(req,env){const db=createDbAdapter(env);try{if(!d
    const share=await one(db,'SELECT * FROM shares WHERE symbol=?',sym);
    if(!share)continue;
    const depth=await one(db,"SELECT COALESCE(SUM(CASE WHEN side='buy' THEN remaining_qty ELSE 0 END),0) buy_qty,COALESCE(SUM(CASE WHEN side='sell' THEN remaining_qty ELSE 0 END),0) sell_qty FROM limit_orders WHERE symbol=? AND status IN('open','partial')",sym);
-   const v=computeValuation({share,scores:b.scores,buyQty:depth?.buy_qty||0,sellQty:depth?.sell_qty||0,sentimentScore:Number(b.sentiment_score||0),eventCategory:b.event_category||'none',skipCpiChange:!!b.skip_cpi_change,pctLimit:cfg.max_change||10});
+   const v=computeValuation({share,scores:b.scores,buyQty:depth?.buy_qty||0,sellQty:depth?.sell_qty||0,dsOverride:b.ds_override??null,sentimentScore:Number(b.sentiment_score||0),eventCategory:b.event_category||'none',skipCpiChange:!!b.skip_cpi_change,pctLimit:cfg.max_change||10});
    const sameDay=istDay(share.updated_at)===istDay(t),base=sameDay?share.previous:share.price;
    const stmts=[
     q(db,'UPDATE shares SET cpi=?,prev_cpi=?,rating=?,reference_price=?,price=?,previous=?,opening=?,high=?,low=?,formula_version=?,updated_at=? WHERE symbol=?',v.new_cpi,v.prev_cpi,v.rating,v.new_fv,v.new_fv,base,sameDay?share.opening:base,Math.max(v.new_fv,sameDay?share.high:base),Math.min(v.new_fv,sameDay?share.low:base),FORMULA_VERSION,t,sym),
